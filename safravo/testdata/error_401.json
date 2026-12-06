@@ -1,0 +1,7 @@
+{
+  "statusCode": 401,
+  "error": "ProviderAuthenticationError",
+  "code": "SMS_PROVIDER_AUTHENTICATION_FAILED",
+  "message": "The messaging account credentials were rejected by the provider.",
+  "providerCode": 1006
+}
