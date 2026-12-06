@@ -1,0 +1,21 @@
+{
+  "SMSMessageData": {
+    "Message": "Sent to 1/2 Total Cost: KES 0.8000",
+    "Recipients": [
+      {
+        "statusCode": 101,
+        "number": "+254711000000",
+        "cost": "KES 0.8000",
+        "status": "Success",
+        "messageId": "ATXid_bulk_001"
+      },
+      {
+        "statusCode": 403,
+        "number": "+254700000000",
+        "cost": "0",
+        "status": "InvalidPhoneNumber",
+        "messageId": "None"
+      }
+    ]
+  }
+}

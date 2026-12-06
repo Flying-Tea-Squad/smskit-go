@@ -1,0 +1,14 @@
+{
+  "SMSMessageData": {
+    "Message": "Sent to 1/1 Total Cost: KES 0.8000",
+    "Recipients": [
+      {
+        "statusCode": 102,
+        "number": "+254711000000",
+        "cost": "KES 0.8000",
+        "status": "Queued",
+        "messageId": "ATXid_queued_001"
+      }
+    ]
+  }
+}
