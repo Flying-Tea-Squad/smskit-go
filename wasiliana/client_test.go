@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,36 +18,48 @@ import (
 
 const testKey = "secret-key-123"
 
-func fixture(t *testing.T, name string) string {
-	t.Helper()
+func fixture(tb testing.TB, name string) string {
+	tb.Helper()
 	b, err := os.ReadFile("testdata/" + name)
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	return string(b)
 }
 
-func newClient(t *testing.T, h http.HandlerFunc, mut func(*Config)) (*Client, *int32) {
-	t.Helper()
+func newClient(tb testing.TB, h http.HandlerFunc, mut func(*Config)) (*Client, *int32) {
+	tb.Helper()
 	var n int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&n, 1)
 		h(w, r)
 	}))
-	t.Cleanup(srv.Close)
+	tb.Cleanup(srv.Close)
 	cfg := Config{APIKey: testKey, BaseURL: srv.URL}
 	if mut != nil {
 		mut(&cfg)
 	}
 	c, err := New(cfg)
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	return c, &n
 }
 
 func msg() smskit.SMSMessage {
 	return smskit.SMSMessage{To: "254700000000", From: "company-x", Body: "hello"}
+}
+
+func assertNoLeak(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	for _, s := range []string{testKey, "254700000000", "hello"} {
+		if strings.Contains(err.Error(), s) {
+			t.Errorf("error leaks %q: %v", s, err)
+		}
+	}
 }
 
 func TestNewRejectsEmptyKey(t *testing.T) {
@@ -125,6 +138,7 @@ func TestSendErrors(t *testing.T) {
 		{"405", 405, `{}`, smskit.ErrorProvider, false, ""},
 		{"429", 429, `{}`, smskit.ErrorRateLimited, true, ""},
 		{"500", 500, `oops`, smskit.ErrorTemporary, true, ""},
+		{"500 unknown text drops phone", 500, `{"message":"failed for 254700000000"}`, smskit.ErrorTemporary, true, "Internal Server Error"},
 		{"503", 503, ``, smskit.ErrorTemporary, true, ""},
 		{"malformed json", 200, `{not json`, smskit.ErrorProvider, false, "malformed response"},
 		{"empty body", 200, ``, smskit.ErrorProvider, false, "malformed response"},
@@ -151,11 +165,7 @@ func TestSendErrors(t *testing.T) {
 			if tc.message != "" && pe.Message != tc.message {
 				t.Errorf("message = %q, want %q", pe.Message, tc.message)
 			}
-			for _, s := range []string{testKey, "254700000000", "hello"} {
-				if strings.Contains(err.Error(), s) {
-					t.Errorf("error leaks %q: %v", s, err)
-				}
-			}
+			assertNoLeak(t, err)
 		})
 	}
 }
@@ -163,13 +173,15 @@ func TestSendErrors(t *testing.T) {
 func TestInvalidInputMakesNoRequest(t *testing.T) {
 	c, n := newClient(t, func(w http.ResponseWriter, r *http.Request) {}, nil)
 	for _, m := range []smskit.SMSMessage{
-		{From: "x", Body: "b"},
+		{From: "x", Body: "hello"},
 		{To: "254700000000", From: "x"},
-		{To: "254700000000", Body: "b"},
+		{To: "254700000000", Body: "hello"},
 	} {
-		if _, err := c.SendSMS(context.Background(), m); !errors.Is(err, smskit.ErrInvalidRequest) {
+		_, err := c.SendSMS(context.Background(), m)
+		if !errors.Is(err, smskit.ErrInvalidRequest) {
 			t.Errorf("%+v: err = %v", m, err)
 		}
+		assertNoLeak(t, err)
 	}
 	if atomic.LoadInt32(n) != 0 {
 		t.Errorf("%d requests sent", *n)
@@ -185,6 +197,7 @@ func TestCancelledContext(t *testing.T) {
 	if !errors.As(err, &pe) || pe.Kind != smskit.ErrorTransport || pe.Retryable {
 		t.Fatalf("err = %v", err)
 	}
+	assertNoLeak(t, err)
 }
 
 func TestTimeoutNotRetried(t *testing.T) {
@@ -196,10 +209,55 @@ func TestTimeoutNotRetried(t *testing.T) {
 	if !errors.As(err, &pe) || pe.Kind != smskit.ErrorTransport || pe.Retryable {
 		t.Fatalf("err = %v", err)
 	}
-	if strings.Contains(err.Error(), testKey) {
-		t.Errorf("error leaks key: %v", err)
-	}
+	assertNoLeak(t, err)
 	if got := atomic.LoadInt32(n); got != 1 {
 		t.Errorf("requests = %d, want exactly 1 (no retry)", got)
 	}
+}
+
+func TestConcurrentSendSMS(t *testing.T) {
+	successBody := fixture(t, "send_success.json")
+	c, n := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(successBody))
+	}, nil)
+
+	const workers = 50
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := c.SendSMS(context.Background(), msg())
+			if err != nil {
+				errs <- err
+				return
+			}
+			if res.Status != smskit.StatusAccepted {
+				errs <- errors.New("unexpected status: " + string(res.Status))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(n); got != workers {
+		t.Errorf("requests = %d, want %d", got, workers)
+	}
+}
+
+func TestResponseBodyLimit(t *testing.T) {
+	c, _ := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("x", (1<<20)+10)))
+	}, nil)
+
+	_, err := c.SendSMS(context.Background(), msg())
+	var pe *smskit.ProviderError
+	if !errors.As(err, &pe) || pe.Kind != smskit.ErrorTransport || pe.Retryable {
+		t.Fatalf("err = %v, want non-retryable ErrorTransport", err)
+	}
+	assertNoLeak(t, err)
 }

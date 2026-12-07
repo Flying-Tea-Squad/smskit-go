@@ -28,11 +28,18 @@ func New(httpClient *http.Client, userAgent string) *Client {
 
 // Do executes a context-bound request and returns a bounded response body.
 func (c *Client) Do(ctx context.Context, req *http.Request) (int, []byte, error) {
+	if req == nil {
+		return 0, nil, fmt.Errorf("nil request")
+	}
 	req = req.WithContext(ctx)
 	if c.UserAgent != "" && req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", c.UserAgent)
 	}
-	resp, err := c.HTTP.Do(req)
+	httpClient := c.HTTP
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: defaultTimeout}
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return 0, nil, fmt.Errorf("send request: %w", err)
 	}
